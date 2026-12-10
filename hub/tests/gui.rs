@@ -15,7 +15,10 @@ fn fixture(with_project: bool) -> Fixture {
     let paths = settings::AppPaths::under(&dir.path().join("data"));
     paths.ensure().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let s = settings::Settings { language: "en".into(), theme: "dark".into(), ..Default::default() };
+    // Not the PC's real Unity CLI: when that one is slow, every test that lists projects times out. `where.exe`
+    // returns at once with nothing usable, so editors come from the folder scan alone.
+    let cli = std::env::var_os("SystemRoot").map(|r| std::path::PathBuf::from(r).join("System32/where.exe"));
+    let s = settings::Settings { language: "en".into(), theme: "dark".into(), unity_cli_path: cli, ..Default::default() };
     let st = Arc::new(AppState {
         settings: Mutex::new(s),
         db: Mutex::new(db::Db::open(&paths.data.join("t.db")).unwrap()),
@@ -506,6 +509,7 @@ fn row_menu_holds_remove_and_goes_through_the_review_dialog() {
 #[test]
 fn settings_has_unity_cli_and_editor_folder_controls() {
     let f = fixture(false);
+    f.st.settings.lock().unwrap().unity_cli_path = None; // this page shows the not-chosen state
     let mut h = harness(&f);
     h.query_all(egui_kittest::kittest::by().label("Settings")).last().unwrap().click();
     settle(&mut h);
