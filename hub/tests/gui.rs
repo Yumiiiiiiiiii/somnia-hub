@@ -501,8 +501,14 @@ fn row_menu_holds_remove_and_goes_through_the_review_dialog() {
     settle(&mut h);
     wait_for(&mut h, "Remove");
     h.get_by_label("Remove").click();
-    settle(&mut h);
-    assert!(has(&h, "Review changes") || has(&h, "Apply"), "a review dialog opens instead of removing at once");
+    // the plan is worked out in the background, so wait for it rather than for a fixed time
+    for _ in 0..100 {
+        settle(&mut h);
+        if has(&h, "Review changes") || has(&h, "Apply") {
+            return;
+        }
+    }
+    panic!("a review dialog opens instead of removing at once");
 }
 
 /// Settings exposes the Unity CLI path and extra editor folders (previously stored but unreachable).
