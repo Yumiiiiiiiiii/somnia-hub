@@ -646,7 +646,7 @@ pub async fn update_sdk(s: &Arc<AppState>, id: String) -> Result<String> {
         .map_err(|e| AppError::Other(e.to_string()))?;
         if let Some(kept) = crate::sdk_update::cleanup_work_dir(&root, res.is_ok()) {
             let e = res.err().map(|e| e.to_string()).unwrap_or_default();
-            return Err(AppError::Integrity(format!("{e}; original SDK files kept in {}", kept.display())));
+            return Err(AppError::OriginalsKept { dir: kept.display().to_string(), cause: e });
         }
         let fp = res?;
         let stt = ctx.app.clone();

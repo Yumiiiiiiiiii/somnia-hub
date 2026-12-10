@@ -47,10 +47,7 @@ pub fn swap_managed(project: &Path, staging: &Path, old_dir: &Path) -> Result<Ve
             }
         }
         if !stuck.is_empty() {
-            return Err(AppError::Integrity(format!(
-                "{e}; the rollback was incomplete, the original SDK folders are kept in {}",
-                old_dir.display()
-            )));
+            return Err(AppError::Integrity(format!("{e}; the rollback was incomplete")));
         }
         return Err(e);
     }

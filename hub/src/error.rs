@@ -19,6 +19,10 @@ pub enum AppError {
     UnsafeArchive(String),
     #[error("integrity check failed: {0}")]
     Integrity(String),
+    /// An SDK update failed and the original SDK folders are still parked in `dir`. The message is
+    /// `dir`, a newline, then the cause: the UI splits it to keep the folder on screen.
+    #[error("{dir}\n{cause}")]
+    OriginalsKept { dir: String, cause: String },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("conflict: {0}")]
@@ -40,6 +44,7 @@ impl AppError {
             AppError::UnsafePath(_) => "unsafe_path",
             AppError::UnsafeArchive(_) => "unsafe_archive",
             AppError::Integrity(_) => "integrity",
+            AppError::OriginalsKept { .. } => "originals_kept",
             AppError::NotFound(_) => "not_found",
             AppError::Conflict(_) => "conflict",
             AppError::Cancelled => "cancelled",

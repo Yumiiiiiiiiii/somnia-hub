@@ -32,6 +32,8 @@ pub enum Dialog {
     /// No downloaded copy was found: say how to get one (the store page is already open unless the account owns
     /// it) and offer to pick the file by hand.
     AssetMissing { project: String, id: &'static str, owned: bool },
+    /// A failed SDK update left original files in `dir`. Closes only by its button.
+    OriginalsKept { name: String, dir: String, cause: String },
 }
 
 #[derive(Clone)]
@@ -77,6 +79,11 @@ impl Dialog {
         let pre = app.settings().show_prerelease;
         Dialog::Install { list, pre, ver: String::new(), cs: String::new(), plan: Default::default(), asked: Default::default(), req: Default::default() }
     }
+    /// From the message of `AppError::OriginalsKept` (folder, newline, cause).
+    pub fn originals_kept(name: String, message: &str) -> Dialog {
+        let (dir, cause) = message.split_once('\n').unwrap_or((message, ""));
+        Dialog::OriginalsKept { name, dir: dir.to_string(), cause: cause.to_string() }
+    }
     pub fn history(app: &mut App) -> Dialog {
         let id = app.pk.pid.clone();
         let items: Shared<Vec<Snapshot>> = Default::default();
@@ -113,6 +120,7 @@ impl App {
             Dialog::History { .. } => self.t("pkg.historyTitle"),
             Dialog::PkPlan { .. } => self.t("pkg.planTitle"),
             Dialog::AssetMissing { .. } => self.t("asset.missingTitle"),
+            Dialog::OriginalsKept { .. } => self.t("kept.title"),
         };
         let wide = matches!(d, Dialog::PkPlan { .. });
         let mut keep = true;
@@ -122,7 +130,8 @@ impl App {
             ui.add_space(8.0);
             keep = self.dialog_body(ui, d);
         });
-        if modal.should_close() {
+        // a stray Esc or backdrop click must not take the folder path off screen
+        if modal.should_close() && !matches!(d, Dialog::OriginalsKept { .. }) {
             keep = false;
         }
         keep
@@ -163,6 +172,29 @@ impl App {
                     return false;
                 }
                 !cancel
+            }
+            Dialog::OriginalsKept { name, dir, cause } => {
+                ui.label(self.tf("kept.body", &[("name", name)]));
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(dir.as_str()).monospace()).wrap());
+                if !cause.is_empty() {
+                    ui.add_space(4.0);
+                    muted(ui, cause);
+                }
+                ui.add_space(8.0);
+                let mut close = false;
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if primary_button(ui, &self.t("kept.open")).clicked()
+                        && let Err(e) = std::process::Command::new("explorer").arg(dir.as_str()).spawn()
+                    {
+                        self.fail(e.into());
+                    }
+                    if ui.button(self.t("kept.copy")).clicked() {
+                        ui.ctx().copy_text(dir.clone());
+                    }
+                    close = ui.button(self.t("common.close")).clicked();
+                });
+                !close
             }
             Dialog::AssetMissing { project, id, owned } => {
                 let Some(a) = crate::assetstore::asset(id) else { return false };
