@@ -22,10 +22,18 @@ pub fn read_manifest(project: &Path) -> Result<Value> {
     Ok(v)
 }
 
-fn write_manifest(project: &Path, v: &Value) -> Result<()> {
-    let mut s = serde_json::to_string_pretty(v)?; // 2-space indent, like Unity
+/// `v` as manifest.json text: 2-space indent like Unity, with the line endings the file already uses, so
+/// an edit does not show up in git as a change to every line.
+pub(crate) fn manifest_text(project: &Path, v: &Value) -> Result<String> {
+    let mut s = serde_json::to_string_pretty(v)?;
     s.push('\n');
-    atomic_write(&manifest_path(project), s.as_bytes())
+    let crlf = std::fs::read(manifest_path(project)).is_ok_and(|old| old.windows(2).any(|w| w == b"\r\n"));
+    // pretty-printed JSON escapes newlines inside strings, so every '\n' here is a line ending
+    Ok(if crlf { s.replace('\n', "\r\n") } else { s })
+}
+
+fn write_manifest(project: &Path, v: &Value) -> Result<()> {
+    atomic_write(&manifest_path(project), manifest_text(project, v)?.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -180,10 +188,31 @@ pub struct SearchResult {
 }
 
 /// Sort key of a semver-like version: numbers, then releases after their pre-releases.
-pub(crate) fn ver_key(v: &str) -> (Vec<u64>, bool, String) {
+/// One dot-separated pre-release identifier. Declaration order matters for the derived `Ord`:
+/// numeric identifiers sort below alphanumeric ones (semver 2.0.0 §11).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+/// Sort key with semver precedence: build metadata (`+...`) is ignored, a release sorts above its
+/// pre-releases, and pre-release identifiers compare numerically when they are digits
+/// (`1.0.0-preview.9` < `1.0.0-preview.10`).
+pub(crate) fn ver_key(v: &str) -> (Vec<u64>, bool, Vec<PreId>) {
+    let v = v.trim().split_once('+').map_or(v.trim(), |(a, _)| a);
     let (core, pre) = v.split_once('-').map(|(a, b)| (a, Some(b))).unwrap_or((v, None));
     let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
-    (nums, pre.is_none(), pre.unwrap_or("").to_string())
+    let pre_ids = pre
+        .unwrap_or("")
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.parse() {
+            Ok(n) if p.bytes().all(|b| b.is_ascii_digit()) => PreId::Num(n),
+            _ => PreId::Text(p.to_string()),
+        })
+        .collect();
+    (nums, pre.is_none(), pre_ids)
 }
 
 fn registry_base(url: &str) -> Result<String> {
@@ -658,5 +687,42 @@ Connection: close
         let mut m = serde_json::json!({});
         let bad = Scoped { name: "x".into(), url: "https://user:hunter2@example.com".into(), scopes: vec!["com.a".into()] };
         assert!(merge_scoped(&mut m, &bad).is_err(), "userinfo in a registry URL ends up in manifest.json, logs and error messages");
+    }
+}
+
+#[cfg(test)]
+mod version_order {
+    use super::ver_key;
+
+    #[test]
+    fn follows_semver_precedence() {
+        let ordered = [
+            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+            "1.0.0-rc.1", "1.0.0", "1.0.1-preview.9", "1.0.1-preview.10", "1.0.1", "1.10.0",
+        ];
+        for w in ordered.windows(2) {
+            assert!(ver_key(w[0]) < ver_key(w[1]), "{} < {}", w[0], w[1]);
+        }
+        assert_eq!(ver_key("2.1.0+build.5"), ver_key("2.1.0"));
+        assert!(ver_key("2.1.0-pre+x") < ver_key("2.1.0"));
+    }
+}
+
+#[cfg(test)]
+mod line_endings {
+    use super::{manifest_path, write_manifest};
+
+    #[test]
+    fn manifest_keeps_its_line_endings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Packages")).unwrap();
+        let v = serde_json::json!({ "dependencies": { "a": "1.0.0" } });
+        for (before, crlf) in [("{\r\n}\r\n", true), ("{\n}\n", false)] {
+            std::fs::write(manifest_path(d.path()), before).unwrap();
+            write_manifest(d.path(), &v).unwrap();
+            let after = std::fs::read_to_string(manifest_path(d.path())).unwrap();
+            let lines = after.matches('\n').count();
+            assert_eq!(after.matches("\r\n").count(), if crlf { lines } else { 0 }, "{after:?}");
+        }
     }
 }

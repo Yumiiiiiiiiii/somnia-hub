@@ -67,6 +67,12 @@ impl App {
                     self.pk.tab = super::packages::Tab::Registries;
                 } else if name == "dlg-asset" {
                     self.open_dialog(super::dialogs::Dialog::AssetMissing { project: String::new(), id: "242307", owned: false });
+                } else if name == "dlg-kept" {
+                    // sample text only, to check the layout with a long path
+                    self.open_dialog(super::dialogs::Dialog::originals_kept(
+                        "SomniumSpaceSDK".into(),
+                        "C:\\Users\\you\\Documents\\Unity Projects\\.somnia-update-3f9c1a7e-5b2d-4c8e-9a41-7d6e2f0b8c53\\old\nintegrity check failed: Access is denied. (os error 5); the rollback was incomplete",
+                    ));
                 } else if let Some(p) = page_of(&name) {
                     if let Ok(project) = std::env::var("SOMNIA_SHOT_PROJECT") {
                         let _ = crate::service::add_project(&self.st, project);

@@ -59,3 +59,9 @@ Removed from the repository: the Tauri prototype `app/` (kept locally), old scre
 Dynamic Bone and Magica Cloth 2 can be imported from the Add tab when Unity has downloaded them; otherwise the store page opens. New `hub/src/assetstore.rs`. Committed and installed on 2026-12-10.
 Later: the tab can also ask the Unity account (through a signed-in Editor) what was bought. Committed and installed on 2026-12-10.
 Then: the check runs through the Unity CLI without a window. Committed and installed on 2026-12-10.
+
+## 2026-12-11 Kept SDK originals stay on screen
+Fix on top of PR 1 (branch `fix/show-kept-sdk-path`): after a failed SDK update that leaves original files in `.somnia-update-*/old`, a dialog shows the folder until closed (open / copy). Not pushed.
+
+## 2026-12-11 Review of PR 1 and PR 2, three more fixes
+Local branch `review/prs-debug`: PR 1 + the kept-folder dialog + PR 2 + restore of device-like file names, panicking tasks, CRLF manifests. Not pushed.

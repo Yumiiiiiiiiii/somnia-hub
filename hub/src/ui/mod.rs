@@ -68,6 +68,8 @@ pub struct App {
     jobs: Vec<Job>,
     pub toasts: Vec<Toast>,
     pub dialog: Option<dialogs::Dialog>,
+    /// Notices that must be read; each opens as soon as no other dialog is up.
+    pending: std::collections::VecDeque<dialogs::Dialog>,
     // data
     pub projects: Option<Vec<ProjectView>>,
     pub editors: Option<EditorsView>,
@@ -101,6 +103,7 @@ impl App {
             jobs: vec![],
             toasts: vec![],
             dialog: None,
+            pending: Default::default(),
             projects: None,
             editors: None,
             sdk: None,
@@ -262,6 +265,11 @@ impl App {
                     }
                     TaskState::Failed => {
                         if let Some(e) = &t.error {
+                            if e.code == "originals_kept" {
+                                // a toast would vanish with the only pointer to the user's files
+                                self.pending.push_back(dialogs::Dialog::originals_kept(self.task_title(t), &e.message));
+                                continue;
+                            }
                             let bare = e.message.strip_prefix("conflict: ").unwrap_or(&e.message).to_string();
                             msgs.push((ToastKind::Err, self.fail_text(&e.code, &e.message, &bare)));
                         }
@@ -328,6 +336,9 @@ impl App {
             Page::Downloads => self.downloads_screen(ui),
             Page::Settings => self.settings_screen(ui),
         });
+        if self.dialog.is_none() {
+            self.dialog = self.pending.pop_front();
+        }
         self.show_dialog(&ctx);
         self.show_toasts(&ctx);
     }

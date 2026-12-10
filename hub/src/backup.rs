@@ -64,8 +64,16 @@ fn sanitize(name: &str) -> String {
     if s.is_empty() { "project".into() } else { s }
 }
 
-pub fn backup_file_name(project_name: &str, now: i64) -> String {
-    format!("{}-{}.zip", sanitize(project_name), fmt_ts(now))
+/// Short, filename-safe key for a project id. It goes into backup file names so retention never
+/// touches another project's backups, even one with the same (or a renamed) display name.
+pub fn project_key(project_id: &str) -> String {
+    let k: String = project_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>().to_ascii_lowercase();
+    if k.is_empty() { "project".into() } else { k }
+}
+
+/// `<name>-<project key>-<timestamp>.zip`
+pub fn backup_file_name(project_name: &str, project_key: &str, now: i64) -> String {
+    format!("{}-{}-{}.zip", sanitize(project_name), project_key, fmt_ts(now))
 }
 
 struct Entry {
@@ -113,6 +121,8 @@ fn collect(project: &Path, opts: &BackupOptions, excluded: &mut Vec<String>, sym
 pub struct CreateArgs<'a> {
     pub project: &'a Path,
     pub project_name: &'a str,
+    /// From `project_key(project id)`.
+    pub project_key: &'a str,
     pub dest_dir: &'a Path,
     pub opts: BackupOptions,
     pub reason: &'a str,
@@ -134,7 +144,7 @@ pub fn create_backup(a: &CreateArgs, cancel: &CancellationToken, mut on_progress
     let (mut excluded, mut symlinks) = (vec![], 0u64);
     let entries = collect(a.project, &a.opts, &mut excluded, &mut symlinks)?;
     let total: u64 = entries.iter().map(|e| e.size).sum();
-    let final_path = a.dest_dir.join(backup_file_name(a.project_name, a.now));
+    let final_path = a.dest_dir.join(backup_file_name(a.project_name, a.project_key, a.now));
     let part = final_path.with_extension("zip.part");
     let res = (|| -> Result<u64> {
         let f = std::io::BufWriter::new(std::fs::File::create(&part)?);
@@ -233,13 +243,27 @@ pub fn verify_backup(zip_path: &Path, cancel: &CancellationToken) -> Result<Back
     Ok(m)
 }
 
+/// Extraction limits for restoring one of our own backups. The defaults are sized for downloaded archives
+/// (8 GB, 200k entries); a project can be larger, and a backup that was created must also restore.
+/// The caps grow with what the backup's manifest says it holds; the per-entry size and ratio checks stay.
+fn restore_limits(m: &BackupManifest) -> ExtractLimits {
+    let d = ExtractLimits::default();
+    ExtractLimits {
+        max_total_bytes: d.max_total_bytes.max(m.source_bytes.saturating_add(64 * 1024 * 1024)),
+        // directories are entries too; a project rarely has more folders than files
+        max_entries: d.max_entries.max((m.file_count as usize).saturating_mul(2).saturating_add(1024)),
+        literal_names: true,
+        ..d
+    }
+}
+
 /// Restore into `dest` (must not exist or be empty) via the safe extractor; the manifest is not written into the project.
 pub fn restore_backup(zip_path: &Path, dest: &Path, cancel: &CancellationToken, on_progress: impl FnMut(u64, u64)) -> Result<()> {
     if dest.exists() && std::fs::read_dir(dest).map(|mut d| d.next().is_some()).unwrap_or(true) {
         return Err(AppError::Conflict("destination_not_empty".into()));
     }
-    read_manifest(zip_path)?;
-    let r = security::safe_extract(zip_path, dest, false, &ExtractLimits::default(), cancel, on_progress);
+    let m = read_manifest(zip_path)?;
+    let r = security::safe_extract(zip_path, dest, false, &restore_limits(&m), cancel, on_progress);
     if r.is_err() {
         let _ = std::fs::remove_dir_all(dest);
     }
@@ -248,18 +272,28 @@ pub fn restore_backup(zip_path: &Path, dest: &Path, cancel: &CancellationToken, 
     Ok(())
 }
 
-/// Keep the newest `keep` backups of `project_name`, delete older ones. Only touches files that look like ours.
-pub fn prune(dir: &Path, project_name: &str, keep: usize) -> Result<Vec<PathBuf>> {
-    let prefix = format!("{}-", sanitize(project_name));
-    let mut mine: Vec<PathBuf> = std::fs::read_dir(dir)?
+/// Timestamp part of `<anything>-<project_key>-<YYYYMMDD-HHMMSS>.zip`, if the name has that shape.
+fn backup_ts<'n>(file_name: &'n str, project_key: &str) -> Option<&'n str> {
+    let stem = file_name.strip_suffix(".zip")?;
+    let (rest, ts) = stem.split_at_checked(stem.len().checked_sub(15)?)?;
+    let ok = ts.as_bytes()[8] == b'-' && ts.bytes().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit());
+    (ok && rest.strip_suffix('-')?.ends_with(&format!("-{project_key}"))).then_some(ts)
+}
+
+/// Keep the newest `keep` backups of the project with `project_key`, delete older ones.
+/// Matches on the key, not the display name: projects that share a name never prune each other's
+/// backups, and a renamed project still prunes its earlier ones. Older files without a key are left alone.
+pub fn prune(dir: &Path, project_key: &str, keep: usize) -> Result<Vec<PathBuf>> {
+    let mut mine: Vec<(String, PathBuf)> = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            n.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".zip")).is_some_and(|ts| ts.len() == 15 && ts.as_bytes()[8] == b'-' && ts.bytes().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit()))
+        .filter_map(|p| {
+            let n = p.file_name()?.to_string_lossy().to_string();
+            Some((backup_ts(&n, project_key)?.to_string(), p))
         })
         .collect();
-    mine.sort(); // timestamp in the name sorts chronologically
+    mine.sort(); // by timestamp: chronological even when the display name changed
+    let mut mine: Vec<PathBuf> = mine.into_iter().map(|(_, p)| p).collect();
     let remove = mine.len().saturating_sub(keep);
     let gone: Vec<PathBuf> = mine.drain(..remove).collect();
     for p in &gone {
@@ -284,7 +318,43 @@ mod tests {
         std::fs::create_dir_all(root.join("Assets/EmptyDir")).unwrap();
     }
     fn args<'a>(p: &'a Path, d: &'a Path) -> CreateArgs<'a> {
-        CreateArgs { project: p, project_name: "My Proj", dest_dir: d, opts: BackupOptions::default(), reason: "manual", unity_version: Some("6000.3.28f1".into()), now: 1_796_725_815 }
+        CreateArgs { project: p, project_name: "My Proj", project_key: "abcd1234", dest_dir: d, opts: BackupOptions::default(), reason: "manual", unity_version: Some("6000.3.28f1".into()), now: 1_796_725_815 }
+    }
+
+    #[test]
+    fn restores_files_named_like_windows_devices() {
+        let t = tempfile::tempdir().unwrap();
+        let (proj, bk, out) = (t.path().join("p"), t.path().join("bk"), t.path().join("out"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let verbatim = std::fs::canonicalize(&proj).unwrap();
+        let names = ["aux.png", "con.mat", "COM1.cs", "nul.txt", "lpt1"];
+        std::fs::create_dir_all(verbatim.join("Assets").join("prn")).unwrap();
+        for n in names {
+            std::fs::write(verbatim.join("Assets").join("prn").join(n), n).unwrap();
+        }
+        let c = CancellationToken::new();
+        let zip = create_backup(&args(&proj, &bk), &c, |_, _| {}).unwrap().path;
+        restore_backup(&zip, &out, &c, |_, _| {}).unwrap();
+        let restored = std::fs::canonicalize(&out).unwrap().join("Assets").join("prn");
+        for n in names {
+            assert_eq!(std::fs::read_to_string(restored.join(n)).unwrap(), n);
+        }
+    }
+
+    #[test]
+    fn restore_limits_grow_with_the_backup() {
+        let mut m = BackupManifest {
+            format: 1, project_name: "p".into(), source_path: "x".into(), created_at: 0, unity_version: None,
+            file_count: 10, source_bytes: 10, excluded: vec![], skipped_symlinks: 0, reason: "manual".into(),
+        };
+        let d = ExtractLimits::default();
+        let small = restore_limits(&m);
+        assert_eq!((small.max_total_bytes, small.max_entries), (d.max_total_bytes, d.max_entries));
+        m.source_bytes = 20 * 1024 * 1024 * 1024;
+        m.file_count = 350_000;
+        let big = restore_limits(&m);
+        assert!(big.max_total_bytes > m.source_bytes && big.max_entries > 350_000);
+        assert_eq!(big.max_ratio, d.max_ratio);
     }
 
     #[test]
@@ -292,7 +362,8 @@ mod tests {
         assert_eq!(fmt_ts(0), "19700101-000000");
         assert_eq!(fmt_ts(1_796_725_815), "20261208-103015");
         assert_eq!(fmt_ts(951_782_400), "20000229-000000"); // leap day
-        assert_eq!(backup_file_name("a/b c", 0), "a_b_c-19700101-000000.zip");
+        assert_eq!(backup_file_name("a/b c", "k1", 0), "a_b_c-k1-19700101-000000.zip");
+        assert_eq!(project_key("1F3A-9b2c-4d5e"), "1f3a9b2c");
     }
 
     #[test]
@@ -355,14 +426,22 @@ mod tests {
     #[test]
     fn prune_keeps_newest_and_only_ours() {
         let t = tempfile::tempdir().unwrap();
-        for ts in [100, 200, 300, 400] {
-            std::fs::write(t.path().join(backup_file_name("P", ts)), b"x").unwrap();
+        let f = |name: &str, key: &str, ts| t.path().join(backup_file_name(name, key, ts));
+        for ts in [100, 200, 400] {
+            std::fs::write(f("P", "aaaa1111", ts), b"x").unwrap();
         }
+        std::fs::write(f("Renamed", "aaaa1111", 300), b"x").unwrap(); // same project after a rename
         std::fs::write(t.path().join("P-notes.zip"), b"x").unwrap();
-        std::fs::write(t.path().join(backup_file_name("Other", 1)), b"x").unwrap();
-        let gone = prune(t.path(), "P", 2).unwrap();
+        std::fs::write(t.path().join("P-19700101-000001.zip"), b"x").unwrap(); // legacy name, no key
+        // another project with the same display name
+        for ts in [1, 2, 3] {
+            std::fs::write(f("P", "bbbb2222", ts), b"x").unwrap();
+        }
+        let gone = prune(t.path(), "aaaa1111", 2).unwrap();
         assert_eq!(gone.len(), 2);
-        assert!(t.path().join(backup_file_name("P", 400)).exists() && !t.path().join(backup_file_name("P", 100)).exists());
-        assert!(t.path().join("P-notes.zip").exists() && t.path().join(backup_file_name("Other", 1)).exists());
+        assert!(f("P", "aaaa1111", 400).exists() && f("Renamed", "aaaa1111", 300).exists());
+        assert!(!f("P", "aaaa1111", 100).exists() && !f("P", "aaaa1111", 200).exists());
+        assert!((1..=3).all(|ts| f("P", "bbbb2222", ts).exists()), "same-name project untouched");
+        assert!(t.path().join("P-notes.zip").exists() && t.path().join("P-19700101-000001.zip").exists());
     }
 }

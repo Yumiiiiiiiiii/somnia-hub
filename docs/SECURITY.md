@@ -29,8 +29,13 @@ does and does not do, and the safeguards that are implemented and tested.
 - The Unity CLI is run with validated arguments (version format, 12-hex changeset), never through a shell.
 
 ## Credentials
-- None are stored. Scoped-registry authentication (`.upmconfig.toml`) is not implemented; the UI says so.
-  If added, secrets must live in the OS credential store, never in settings.json, logs or project files.
+- The app stores no credentials of its own (no account, no settings.json secrets).
+- Private-registry tokens the user enters are written to `%USERPROFILE%\.upmconfig.toml`
+  (`[npmAuth."<url>"]`), in plain text, because that is the file Unity's Package Manager reads them from.
+  Only https registry URLs without user info are accepted; values with control characters are refused;
+  other sections of the file are kept byte for byte. Secrets are never logged or shown in the UI (only URL and
+  kind), and the `Authorization` header goes only to that registry (reqwest drops it on cross-origin redirects).
+  See the Japanese section below and `upmauth.rs`.
 
 ## Not done / residual risks
 - The SDK ZIP has no publisher checksum or signature; a compromised server could serve a bad ZIP. Extraction limits

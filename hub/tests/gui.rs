@@ -563,3 +563,21 @@ fn manage_project_never_claims_there_is_no_project_while_loading() {
     }
     wait_for(&mut h, "Installed");
 }
+
+/// The folder holding the user's original SDK files must stay on screen until dismissed.
+#[test]
+fn failed_sdk_update_keeps_the_originals_folder_on_screen() {
+    use somnia_hub::{error::AppError, tasks::TaskCtx};
+    let f = fixture(false);
+    let mut h = harness(&f);
+    let cancel = f.st.tasks.register("t1", "sdk_update", "ZetaProj");
+    let task = TaskCtx { app: f.st.clone(), id: "t1".into(), kind: "sdk_update".into(), title: "ZetaProj".into(), cancel };
+    task.finish(&Err(AppError::OriginalsKept { dir: "D:/work/.somnia-update-1/old".into(), cause: "locked".into() }));
+    wait_for(&mut h, "D:/work/.somnia-update-1/old");
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(has(&h, "D:/work/.somnia-update-1/old"), "Esc does not dismiss it");
+    h.get_by_label("Close").click();
+    settle(&mut h);
+    assert!(!has(&h, "D:/work/.somnia-update-1/old"), "closed by its button");
+}

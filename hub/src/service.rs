@@ -310,7 +310,8 @@ where
     let id = uuid::Uuid::new_v4().to_string();
     let ctx = TaskCtx { app: s.clone(), id: id.clone(), kind: kind.into(), title: title.clone(), cancel: s.tasks.register(&id, kind, &title) };
     s.rt.spawn(async move {
-        let r = f(ctx.clone()).await;
+        // its own task, so a panic comes back as an error instead of leaving this one "Running" for good
+        let r = tokio::spawn(f(ctx.clone())).await.unwrap_or_else(|e| Err(AppError::Other(format!("internal error: {e}"))));
         if let Err(e) = &r {
             tracing::error!("task {} failed: {e}", ctx.kind);
         }
@@ -339,15 +340,16 @@ pub fn backup_project(s: &Arc<AppState>, id: String, reason: Option<String>) -> 
     let (dir, settings) = (backup_dir(s), s.settings.lock().unwrap().clone());
     let unity_version = projects::inspect(&p).unity_version;
     let name = row.name.clone();
+    let key = backup::project_key(&row.id);
     let reason = reason.unwrap_or_else(|| "manual".into());
     Ok(start_task(s, "backup", name.clone(), move |ctx| async move {
         let cancel = ctx.cancel.clone();
         let c2 = ctx.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let opts = backup::BackupOptions { exclude_library: settings.backup_exclude_library, include_git: false };
-            let args = backup::CreateArgs { project: &p, project_name: &name, dest_dir: &dir, opts, reason: &reason, unity_version, now: now() };
+            let args = backup::CreateArgs { project: &p, project_name: &name, project_key: &key, dest_dir: &dir, opts, reason: &reason, unity_version, now: now() };
             backup::create_backup(&args, &cancel, throttled(&c2, "backup", 100.0, 0.0))?;
-            backup::prune(&dir, &name, settings.backup_keep_count.max(1) as usize)?;
+            backup::prune(&dir, &key, settings.backup_keep_count.max(1) as usize)?;
             Ok(())
         })
         .await
@@ -431,6 +433,8 @@ async fn ensure_closed(p: &std::path::Path) -> Result<()> {
 
 pub async fn upm_remove_registry(s: &Arc<AppState>, id: String, name: String) -> Result<()> {
     let (_, p) = project_path(s, &id)?;
+    // same lock as pk_apply: its rollback would otherwise overwrite this edit
+    let _lock = project_lock(&id).await;
     ensure_closed(&p).await?;
     snapshot_manifest(s, &id, &p)?;
     upm::remove_scoped_registry(&p, &name)
@@ -562,6 +566,7 @@ pub fn upm_list_snapshots(s: &Arc<AppState>, id: String) -> Result<Vec<upm::Snap
 
 pub async fn upm_restore_snapshot(s: &Arc<AppState>, id: String, file: String) -> Result<()> {
     let (_, p) = project_path(s, &id)?;
+    let _lock = project_lock(&id).await;
     ensure_closed(&p).await?;
     upm::restore_snapshot(&p, &backup_dir(s), &id, &file, now(), 30)
 }
@@ -620,11 +625,12 @@ pub async fn update_sdk(s: &Arc<AppState>, id: String) -> Result<String> {
         let release = sdk::release_from_zip(&zip)?;
         let unity_version = projects::inspect(&p).unity_version;
         let (c, cancel, pp, name, bd, st) = (ctx.clone(), ctx.cancel.clone(), p.clone(), row.name.clone(), bdir.clone(), settings.clone());
+        let key = backup::project_key(&row.id);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let opts = backup::BackupOptions { exclude_library: st.backup_exclude_library, include_git: false };
-            let args = backup::CreateArgs { project: &pp, project_name: &name, dest_dir: &bd, opts, reason: "before-sdk-update", unity_version, now: now() };
+            let args = backup::CreateArgs { project: &pp, project_name: &name, project_key: &key, dest_dir: &bd, opts, reason: "before-sdk-update", unity_version, now: now() };
             backup::create_backup(&args, &cancel, throttled(&c, "backup", 30.0, 30.0))?;
-            backup::prune(&bd, &name, st.backup_keep_count.max(1) as usize)?;
+            backup::prune(&bd, &key, st.backup_keep_count.max(1) as usize)?;
             Ok(())
         })
         .await
@@ -642,7 +648,10 @@ pub async fn update_sdk(s: &Arc<AppState>, id: String) -> Result<String> {
         })
         .await
         .map_err(|e| AppError::Other(e.to_string()))?;
-        let _ = std::fs::remove_dir_all(&root);
+        if let Some(kept) = crate::sdk_update::cleanup_work_dir(&root, res.is_ok()) {
+            let e = res.err().map(|e| e.to_string()).unwrap_or_default();
+            return Err(AppError::OriginalsKept { dir: kept.display().to_string(), cause: e });
+        }
         let fp = res?;
         let stt = ctx.app.clone();
         let db = stt.db.lock().unwrap();
@@ -1253,4 +1262,34 @@ pub async fn registry_test(s: &Arc<AppState>, url: String) -> Result<RegistrySta
         let _ = save_settings(s, cfg);
     }
     Ok(st)
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_task_ends_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(&dir.path().join("data"));
+        paths.ensure().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let st = Arc::new(AppState {
+            settings: Mutex::new(Settings::default()),
+            db: Mutex::new(Db::open(&paths.data.join("t.db")).unwrap()),
+            paths,
+            tasks: TaskHub::default(),
+            last_sdk_remote: Mutex::new(None),
+            rt: rt.handle().clone(),
+        });
+        start_task(&st, "test", "t".into(), |_| async { panic!("boom") });
+        for _ in 0..200 {
+            if st.tasks.running_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.tasks.running_count(), 0, "the task is still shown as running");
+        assert!(st.tasks.snapshot()[0].error.as_ref().is_some_and(|e| e.message.contains("boom")));
+    }
 }

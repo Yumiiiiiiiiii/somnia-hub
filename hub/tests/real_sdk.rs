@@ -49,7 +49,7 @@ fn backup_restore_real_sdk_project() {
     let _ = std::fs::remove_dir_all(&work);
     let c = CancellationToken::new();
     let t = std::time::Instant::now();
-    let a = CreateArgs { project: &src, project_name: "sdk-extract", dest_dir: &work.join("bk"), opts: BackupOptions::default(), reason: "test", unity_version: Some("6000.3.28f1".into()), now: 1_796_725_815 };
+    let a = CreateArgs { project: &src, project_name: "sdk-extract", project_key: "test0001", dest_dir: &work.join("bk"), opts: BackupOptions::default(), reason: "test", unity_version: Some("6000.3.28f1".into()), now: 1_796_725_815 };
     let info = create_backup(&a, &c, |_, _| {}).unwrap();
     println!("backup: {} files, {} -> {} bytes in {:?}", info.manifest.as_ref().unwrap().file_count, info.manifest.as_ref().unwrap().source_bytes, info.zip_bytes, t.elapsed());
     let t = std::time::Instant::now();

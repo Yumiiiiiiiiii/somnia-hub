@@ -54,3 +54,7 @@ Native hub/ is the product. All 6 debug docs are current (DEBUG_REPORT is the su
 Done and tested (TEST_RESULTS, RESEARCH R11). Committed and installed; not pushed.
 Account check added (`hub/src/assetstore_probe.cs`); committed and installed, not pushed.
 Windowless check done; committed and installed, not pushed.
+
+## 2026-12-11 PR review
+Branch `review/prs-debug` holds both open PRs plus fixes; nothing pushed, master unchanged, PRs not merged or commented on.
+One `cargo test` run had 13 GUI tests time out; reruns passed. Cause not identified (possibly load right after a rebuild).
