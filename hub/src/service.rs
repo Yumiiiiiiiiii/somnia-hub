@@ -432,6 +432,8 @@ async fn ensure_closed(p: &std::path::Path) -> Result<()> {
 
 pub async fn upm_remove_registry(s: &Arc<AppState>, id: String, name: String) -> Result<()> {
     let (_, p) = project_path(s, &id)?;
+    // same lock as pk_apply: its rollback would otherwise overwrite this edit
+    let _lock = project_lock(&id).await;
     ensure_closed(&p).await?;
     snapshot_manifest(s, &id, &p)?;
     upm::remove_scoped_registry(&p, &name)
@@ -563,6 +565,7 @@ pub fn upm_list_snapshots(s: &Arc<AppState>, id: String) -> Result<Vec<upm::Snap
 
 pub async fn upm_restore_snapshot(s: &Arc<AppState>, id: String, file: String) -> Result<()> {
     let (_, p) = project_path(s, &id)?;
+    let _lock = project_lock(&id).await;
     ensure_closed(&p).await?;
     upm::restore_snapshot(&p, &backup_dir(s), &id, &file, now(), 30)
 }

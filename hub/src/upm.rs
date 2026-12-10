@@ -180,10 +180,31 @@ pub struct SearchResult {
 }
 
 /// Sort key of a semver-like version: numbers, then releases after their pre-releases.
-pub(crate) fn ver_key(v: &str) -> (Vec<u64>, bool, String) {
+/// One dot-separated pre-release identifier. Declaration order matters for the derived `Ord`:
+/// numeric identifiers sort below alphanumeric ones (semver 2.0.0 §11).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+/// Sort key with semver precedence: build metadata (`+...`) is ignored, a release sorts above its
+/// pre-releases, and pre-release identifiers compare numerically when they are digits
+/// (`1.0.0-preview.9` < `1.0.0-preview.10`).
+pub(crate) fn ver_key(v: &str) -> (Vec<u64>, bool, Vec<PreId>) {
+    let v = v.trim().split_once('+').map_or(v.trim(), |(a, _)| a);
     let (core, pre) = v.split_once('-').map(|(a, b)| (a, Some(b))).unwrap_or((v, None));
     let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
-    (nums, pre.is_none(), pre.unwrap_or("").to_string())
+    let pre_ids = pre
+        .unwrap_or("")
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.parse() {
+            Ok(n) if p.bytes().all(|b| b.is_ascii_digit()) => PreId::Num(n),
+            _ => PreId::Text(p.to_string()),
+        })
+        .collect();
+    (nums, pre.is_none(), pre_ids)
 }
 
 fn registry_base(url: &str) -> Result<String> {
@@ -658,5 +679,23 @@ Connection: close
         let mut m = serde_json::json!({});
         let bad = Scoped { name: "x".into(), url: "https://user:hunter2@example.com".into(), scopes: vec!["com.a".into()] };
         assert!(merge_scoped(&mut m, &bad).is_err(), "userinfo in a registry URL ends up in manifest.json, logs and error messages");
+    }
+}
+
+#[cfg(test)]
+mod version_order {
+    use super::ver_key;
+
+    #[test]
+    fn follows_semver_precedence() {
+        let ordered = [
+            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11",
+            "1.0.0-rc.1", "1.0.0", "1.0.1-preview.9", "1.0.1-preview.10", "1.0.1", "1.10.0",
+        ];
+        for w in ordered.windows(2) {
+            assert!(ver_key(w[0]) < ver_key(w[1]), "{} < {}", w[0], w[1]);
+        }
+        assert_eq!(ver_key("2.1.0+build.5"), ver_key("2.1.0"));
+        assert!(ver_key("2.1.0-pre+x") < ver_key("2.1.0"));
     }
 }

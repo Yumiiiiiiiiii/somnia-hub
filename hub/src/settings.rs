@@ -78,8 +78,16 @@ impl Default for Settings {
 }
 
 /// Write `bytes` to `path` atomically (temp file in same dir, then rename).
+/// Temp file for one `atomic_write`, unique per call: two writes of the same file in this process (e.g. two
+/// quick settings saves from background tasks) must not share, and tear, one temp file.
+fn temp_path(path: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_extension(format!("tmp{}-{n}", std::process::id()))
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let tmp = temp_path(path);
     // Write + flush to disk first. On any failure (disk full, quota, I/O error) remove the partial temp file so a
     // full disk is not made worse, and leave the real file untouched. fsync before rename so a power loss cannot
     // leave a renamed-but-empty file.
@@ -181,5 +189,23 @@ mod tests {
         assert!(t.path().join("settings.json.bad").exists());
         std::fs::write(&p, r#"{"language":"en","future_key":1}"#).unwrap();
         assert_eq!(Settings::load(&p).language, "en");
+    }
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::{atomic_write, temp_path};
+
+    #[test]
+    fn each_write_uses_its_own_temp_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("settings.json");
+        let (a, b) = (temp_path(&f), temp_path(&f));
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), f.parent(), "same folder, so the rename stays on one volume");
+        atomic_write(&f, b"one").unwrap();
+        atomic_write(&f, b"two").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1, "no temp files left");
     }
 }
