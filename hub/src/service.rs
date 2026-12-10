@@ -89,12 +89,12 @@ pub struct ProjectView {
     pub open_state: &'static str,
 }
 
-fn view(db: &Db, row: ProjectRow, editors: &[unity::UnityEditor], running: &[String]) -> ProjectView {
+fn view(release_of: impl FnOnce(&str) -> Option<String>, row: ProjectRow, editors: &[unity::UnityEditor], running: &[String]) -> ProjectView {
     let p = PathBuf::from(&row.path);
     let inspect = projects::inspect(&p);
     let required = row.unity_override.clone().or_else(|| inspect.unity_version.clone());
     let editor_installed = required.as_ref().map(|v| editors.iter().any(|e| &e.version == v)).unwrap_or(false);
-    let sdk_release_resolved = row.sdk_release.clone().or_else(|| inspect.sdk_fingerprint.as_ref().and_then(|f| db.release_for_fingerprint(f).ok().flatten()));
+    let sdk_release_resolved = row.sdk_release.clone().or_else(|| inspect.sdk_fingerprint.as_deref().and_then(release_of));
     let open_state = if unity::is_project_open(&p, running) { "open" } else if inspect.lockfile_present { "stale_lock" } else { "closed" };
     ProjectView { path_exists: p.is_dir(), row, inspect, required_unity: required, editor_installed, sdk_release_resolved, open_state }
 }
@@ -104,8 +104,10 @@ pub async fn list_projects(s: &Arc<AppState>) -> Result<Vec<ProjectView>> {
     let editors = discover_editors(&settings).await;
     let rows = s.db.lock().unwrap().list_projects()?;
     let running = tokio::task::spawn_blocking(unity::running_project_paths).await.unwrap_or_default();
-    let db = s.db.lock().unwrap();
-    Ok(rows.into_iter().map(|r| view(&db, r, &editors, &running)).collect())
+    // `view` reads and hashes project files, so the database is locked for each lookup only: the UI thread
+    // needs it for favorites, renames and the like
+    let release_of = |f: &str| s.db.lock().unwrap().release_for_fingerprint(f).ok().flatten();
+    Ok(rows.into_iter().map(|r| view(release_of, r, &editors, &running)).collect())
 }
 
 fn folder_name(p: &Path) -> String {
@@ -470,8 +472,7 @@ pub async fn diagnose_project(s: &Arc<AppState>, id: String) -> Result<Vec<crate
     let running = tokio::task::spawn_blocking(unity::running_project_paths).await.unwrap_or_default();
     let git = tokio::task::spawn_blocking(crate::diagnostics::git_available).await.unwrap_or(false);
     let ctx = {
-        let db = s.db.lock().unwrap();
-        let v = view(&db, row, &editors, &running);
+        let v = view(|f| s.db.lock().unwrap().release_for_fingerprint(f).ok().flatten(), row, &editors, &running);
         crate::diagnostics::Ctx {
             open: v.open_state == "open",
             editor_installed: v.editor_installed,
@@ -638,13 +639,15 @@ pub async fn update_sdk(s: &Arc<AppState>, id: String) -> Result<String> {
         ensure_closed(&p).await?; // the user may have launched Unity during the backup
         let root = p.parent().ok_or_else(|| AppError::Other("bad_path".into()))?.join(format!(".somnia-update-{}", ctx.id));
         let (c, cancel, z, r2, pp) = (ctx.clone(), ctx.cancel.clone(), zip.clone(), root.clone(), p.clone());
-        let res = tokio::task::spawn_blocking(move || -> Result<String> {
+        let res = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
             let limits = security::ExtractLimits { include: Some(crate::sdk_update::MANAGED.iter().map(|x| x.to_string()).collect()), ..Default::default() };
             let staging = r2.join("new");
             security::safe_extract(&z, &staging, true, &limits, &cancel, |d, t| c.progress(Some(60.0 + d as f64 * 30.0 / t.max(1) as f64), Some("extract".into()), None, None))?;
             c.progress(Some(92.0), Some("register".into()), None, None);
             crate::sdk_update::swap_managed(&pp, &staging, &r2.join("old"))?;
-            projects::sdk_fingerprint(&pp)
+            // the new SDK is in place from here on: a failed read (an antivirus scanning the new DLLs) must not
+            // report the update as failed and send the user to move the old files back
+            Ok(projects::sdk_fingerprint(&pp).map_err(|e| tracing::warn!("sdk update: fingerprint not read: {e}")).ok())
         })
         .await
         .map_err(|e| AppError::Other(e.to_string()))?;
@@ -656,8 +659,8 @@ pub async fn update_sdk(s: &Arc<AppState>, id: String) -> Result<String> {
         let stt = ctx.app.clone();
         let db = stt.db.lock().unwrap();
         db.set_sdk_release(&row.id, release.as_deref())?;
-        if let Some(rel) = &release {
-            db.record_fingerprint(&fp, rel)?;
+        if let (Some(fp), Some(rel)) = (&fp, &release) {
+            db.record_fingerprint(fp, rel)?;
         }
         *stt.last_sdk_remote.lock().unwrap() = Some(info);
         Ok(())
