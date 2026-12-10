@@ -56,5 +56,6 @@ Account check added (`hub/src/assetstore_probe.cs`); committed and installed, no
 Windowless check done; committed and installed, not pushed.
 
 ## 2026-12-11 PR review
-Branch `review/prs-debug` holds both open PRs plus fixes; nothing pushed, master unchanged, PRs not merged or commented on.
+PR 4 (PR 1 + PR 2 + fixes) is merged into master; PRs 1, 2 and 4 are closed as merged, issue 3 is still open.
 One `cargo test` run had 13 GUI tests time out; reruns passed. Cause not identified (possibly load right after a rebuild).
+The app built from merged master was installed over the old one (starts and closes cleanly; screens not clicked through). The previous installer is kept in hub/dist as `*.prev-2026-12-10.exe`.
