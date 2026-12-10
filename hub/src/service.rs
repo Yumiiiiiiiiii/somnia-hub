@@ -310,7 +310,8 @@ where
     let id = uuid::Uuid::new_v4().to_string();
     let ctx = TaskCtx { app: s.clone(), id: id.clone(), kind: kind.into(), title: title.clone(), cancel: s.tasks.register(&id, kind, &title) };
     s.rt.spawn(async move {
-        let r = f(ctx.clone()).await;
+        // its own task, so a panic comes back as an error instead of leaving this one "Running" for good
+        let r = tokio::spawn(f(ctx.clone())).await.unwrap_or_else(|e| Err(AppError::Other(format!("internal error: {e}"))));
         if let Err(e) = &r {
             tracing::error!("task {} failed: {e}", ctx.kind);
         }
@@ -1261,4 +1262,34 @@ pub async fn registry_test(s: &Arc<AppState>, url: String) -> Result<RegistrySta
         let _ = save_settings(s, cfg);
     }
     Ok(st)
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_task_ends_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::under(&dir.path().join("data"));
+        paths.ensure().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let st = Arc::new(AppState {
+            settings: Mutex::new(Settings::default()),
+            db: Mutex::new(Db::open(&paths.data.join("t.db")).unwrap()),
+            paths,
+            tasks: TaskHub::default(),
+            last_sdk_remote: Mutex::new(None),
+            rt: rt.handle().clone(),
+        });
+        start_task(&st, "test", "t".into(), |_| async { panic!("boom") });
+        for _ in 0..200 {
+            if st.tasks.running_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(st.tasks.running_count(), 0, "the task is still shown as running");
+        assert!(st.tasks.snapshot()[0].error.as_ref().is_some_and(|e| e.message.contains("boom")));
+    }
 }
