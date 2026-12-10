@@ -767,8 +767,7 @@ pub fn apply(project: &Path, ops: &[Op], expect_hash: &str) -> Result<Checkpoint
             }
         }
     }
-    let mut s = serde_json::to_string_pretty(&m)?;
-    s.push('\n');
+    let s = upm::manifest_text(project, &m)?;
     serde_json::from_str::<Value>(&s)?; // validate what we are about to write
     atomic_write(&upm::manifest_path(project), s.as_bytes())?;
     Ok(cp)

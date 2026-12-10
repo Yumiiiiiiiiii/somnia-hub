@@ -22,10 +22,18 @@ pub fn read_manifest(project: &Path) -> Result<Value> {
     Ok(v)
 }
 
-fn write_manifest(project: &Path, v: &Value) -> Result<()> {
-    let mut s = serde_json::to_string_pretty(v)?; // 2-space indent, like Unity
+/// `v` as manifest.json text: 2-space indent like Unity, with the line endings the file already uses, so
+/// an edit does not show up in git as a change to every line.
+pub(crate) fn manifest_text(project: &Path, v: &Value) -> Result<String> {
+    let mut s = serde_json::to_string_pretty(v)?;
     s.push('\n');
-    atomic_write(&manifest_path(project), s.as_bytes())
+    let crlf = std::fs::read(manifest_path(project)).is_ok_and(|old| old.windows(2).any(|w| w == b"\r\n"));
+    // pretty-printed JSON escapes newlines inside strings, so every '\n' here is a line ending
+    Ok(if crlf { s.replace('\n', "\r\n") } else { s })
+}
+
+fn write_manifest(project: &Path, v: &Value) -> Result<()> {
+    atomic_write(&manifest_path(project), manifest_text(project, v)?.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -697,5 +705,24 @@ mod version_order {
         }
         assert_eq!(ver_key("2.1.0+build.5"), ver_key("2.1.0"));
         assert!(ver_key("2.1.0-pre+x") < ver_key("2.1.0"));
+    }
+}
+
+#[cfg(test)]
+mod line_endings {
+    use super::{manifest_path, write_manifest};
+
+    #[test]
+    fn manifest_keeps_its_line_endings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("Packages")).unwrap();
+        let v = serde_json::json!({ "dependencies": { "a": "1.0.0" } });
+        for (before, crlf) in [("{\r\n}\r\n", true), ("{\n}\n", false)] {
+            std::fs::write(manifest_path(d.path()), before).unwrap();
+            write_manifest(d.path(), &v).unwrap();
+            let after = std::fs::read_to_string(manifest_path(d.path())).unwrap();
+            let lines = after.matches('\n').count();
+            assert_eq!(after.matches("\r\n").count(), if crlf { lines } else { 0 }, "{after:?}");
+        }
     }
 }
