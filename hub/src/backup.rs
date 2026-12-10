@@ -252,6 +252,7 @@ fn restore_limits(m: &BackupManifest) -> ExtractLimits {
         max_total_bytes: d.max_total_bytes.max(m.source_bytes.saturating_add(64 * 1024 * 1024)),
         // directories are entries too; a project rarely has more folders than files
         max_entries: d.max_entries.max((m.file_count as usize).saturating_mul(2).saturating_add(1024)),
+        literal_names: true,
         ..d
     }
 }
@@ -318,6 +319,26 @@ mod tests {
     }
     fn args<'a>(p: &'a Path, d: &'a Path) -> CreateArgs<'a> {
         CreateArgs { project: p, project_name: "My Proj", project_key: "abcd1234", dest_dir: d, opts: BackupOptions::default(), reason: "manual", unity_version: Some("6000.3.28f1".into()), now: 1_796_725_815 }
+    }
+
+    #[test]
+    fn restores_files_named_like_windows_devices() {
+        let t = tempfile::tempdir().unwrap();
+        let (proj, bk, out) = (t.path().join("p"), t.path().join("bk"), t.path().join("out"));
+        std::fs::create_dir_all(&proj).unwrap();
+        let verbatim = std::fs::canonicalize(&proj).unwrap();
+        let names = ["aux.png", "con.mat", "COM1.cs", "nul.txt", "lpt1"];
+        std::fs::create_dir_all(verbatim.join("Assets").join("prn")).unwrap();
+        for n in names {
+            std::fs::write(verbatim.join("Assets").join("prn").join(n), n).unwrap();
+        }
+        let c = CancellationToken::new();
+        let zip = create_backup(&args(&proj, &bk), &c, |_, _| {}).unwrap().path;
+        restore_backup(&zip, &out, &c, |_, _| {}).unwrap();
+        let restored = std::fs::canonicalize(&out).unwrap().join("Assets").join("prn");
+        for n in names {
+            assert_eq!(std::fs::read_to_string(restored.join(n)).unwrap(), n);
+        }
     }
 
     #[test]

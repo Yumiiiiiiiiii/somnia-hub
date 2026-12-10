@@ -6,6 +6,10 @@ use std::path::{Component, Path, PathBuf};
 /// Join `rel` onto `base` lexically and guarantee the result stays inside `base`.
 /// Rejects absolute paths, drive prefixes, `..`, NUL and Windows alternate data streams (`:`).
 pub fn join_within(base: &Path, rel: &str) -> Result<PathBuf> {
+    join(base, rel, false)
+}
+
+fn join(base: &Path, rel: &str, literal_names: bool) -> Result<PathBuf> {
     if rel.is_empty() || rel.contains('\0') || rel.contains(':') {
         return Err(AppError::UnsafePath(rel.to_string()));
     }
@@ -16,7 +20,7 @@ pub fn join_within(base: &Path, rel: &str) -> Result<PathBuf> {
             "" | "." => continue,
             ".." => return Err(AppError::UnsafePath(rel.to_string())),
             p => {
-                if is_windows_reserved(p) || p.ends_with('.') || p.ends_with(' ') {
+                if (!literal_names && is_windows_reserved(p)) || p.ends_with('.') || p.ends_with(' ') {
                     return Err(AppError::UnsafePath(rel.to_string()));
                 }
                 out.push(p)
@@ -44,11 +48,15 @@ pub struct ExtractLimits {
     pub max_ratio: u64,
     /// When set, only entries at or under these (top-folder-stripped) paths, plus their sibling `.meta` files, are written.
     pub include: Option<Vec<String>>,
+    /// Accept names such as `aux.png` or `con.mat` and write them through a verbatim (`\\?\`) path, where
+    /// they are ordinary files and never devices. For restoring our own backups: Windows 11 lets a project
+    /// hold such files, so a backup of it must restore. Leave off for downloaded archives.
+    pub literal_names: bool,
 }
 
 impl Default for ExtractLimits {
     fn default() -> Self {
-        Self { max_total_bytes: 8 * 1024 * 1024 * 1024, max_entries: 200_000, max_ratio: 2000, include: None }
+        Self { max_total_bytes: 8 * 1024 * 1024 * 1024, max_entries: 200_000, max_ratio: 2000, include: None, literal_names: false }
     }
 }
 
@@ -97,7 +105,7 @@ pub fn safe_extract(
             && mode & 0o170000 == 0o120000 {
                 return Err(AppError::UnsafeArchive(format!("symlink entry: {name}")));
             }
-        join_within(Path::new("/x"), name.trim_end_matches('/'))
+        join(Path::new("/x"), name.trim_end_matches('/'), limits.literal_names)
             .map_err(|_| AppError::UnsafeArchive(format!("unsafe entry name: {name}")))?;
         total = total.saturating_add(f.size());
         let norm = name.replace('\\', "/");
@@ -132,7 +140,8 @@ pub fn safe_extract(
         total
     };
     std::fs::create_dir_all(dest)?;
-    let dest = dunce::canonicalize(dest)?;
+    // std's canonicalize returns the verbatim form on Windows; dunce turns it back into a normal path
+    let dest = if limits.literal_names { std::fs::canonicalize(dest)? } else { dunce::canonicalize(dest)? };
     let mut report = ExtractReport::default();
     let mut buf = vec![0u8; 256 * 1024];
     for i in 0..zip.len() {
@@ -146,7 +155,7 @@ pub fn safe_extract(
         if rel.is_empty() || !selected(rel, &limits.include) {
             continue;
         }
-        let target = join_within(&dest, rel)?;
+        let target = join(&dest, rel, limits.literal_names)?;
         if f.is_dir() {
             std::fs::create_dir_all(&target)?;
             continue;
